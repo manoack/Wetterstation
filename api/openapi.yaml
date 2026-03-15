@@ -1,0 +1,756 @@
+openapi: 3.0.3
+
+info:
+  title: WetterApp API
+  description: |
+    REST-API der WetterApp-Wetterstation.
+
+    **Authentifizierung** über den Header `X-API-Key`.
+    Es gibt drei Key-Rollen:
+    - **device** – In `stations.api_key` gespeichert. Nur für `POST /api/data`.
+    - **read** – In Tabelle `api_keys`. Alle GET-Endpunkte.
+    - **admin** – In Tabelle `api_keys`. Alle Endpunkte.
+  version: 1.0.0
+
+servers:
+  - url: https://DEINE-API-URL/api
+    description: Produktionsserver
+
+# ---------------------------------------------------------------------------
+# Security
+# ---------------------------------------------------------------------------
+components:
+  securitySchemes:
+    DeviceKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Device-Key einer Station (aus `stations.api_key`)
+    ReadKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Read-Key aus Tabelle `api_keys`
+    AdminKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Admin-Key aus Tabelle `api_keys`
+
+  # -------------------------------------------------------------------------
+  # Wiederverwendbare Schemas
+  # -------------------------------------------------------------------------
+  schemas:
+
+    Error:
+      type: object
+      properties:
+        status:  { type: string, example: error }
+        code:    { type: string, example: INVALID_PARAM }
+        message: { type: string, example: station_id is required. }
+
+    Station:
+      type: object
+      properties:
+        id:          { type: integer, example: 1 }
+        name:        { type: string,  example: Garten }
+        description: { type: string,  nullable: true }
+        location:    { type: string,  nullable: true, example: Südseite Haus }
+        latitude:    { type: number,  format: float, nullable: true }
+        longitude:   { type: number,  format: float, nullable: true }
+        altitude_m:  { type: number,  format: float, nullable: true }
+        sensor_types:
+          type: array
+          items: { type: string }
+          example: [temperature, pressure, rainfall]
+        created_at:  { type: string, format: date-time }
+
+    StationDetail:
+      allOf:
+        - $ref: '#/components/schemas/Station'
+        - type: object
+          properties:
+            sensors:
+              type: array
+              items: { $ref: '#/components/schemas/Sensor' }
+            settings:
+              type: object
+              additionalProperties: { type: string }
+              example:
+                timezone: Europe/Berlin
+                measurement_interval: "60"
+
+    Sensor:
+      type: object
+      properties:
+        id:             { type: integer, example: 1 }
+        name:           { type: string,  example: BME280 Außen }
+        model:          { type: string,  nullable: true, example: BME280 }
+        reporting_type:
+          type: string
+          enum: [delta, counter]
+          example: delta
+        slug:           { type: string,  example: temperature }
+        label:          { type: string,  example: Temperatur }
+        unit:           { type: string,  example: °C }
+        value_type:
+          type: string
+          enum: [absolute, cumulative]
+          example: absolute
+        created_at:     { type: string, format: date-time }
+
+    MeasurementRaw:
+      type: object
+      properties:
+        recorded_at: { type: string, format: date-time }
+        value:       { type: number, example: 21.5 }
+
+    MeasurementAbsolute:
+      type: object
+      properties:
+        period_start: { type: string, format: date-time }
+        avg:          { type: number, example: 18.5 }
+        min:          { type: number, example: 16.2 }
+        max:          { type: number, example: 20.1 }
+        samples:      { type: integer, example: 60 }
+
+    MeasurementCumulative:
+      type: object
+      properties:
+        period_start: { type: string, format: date-time }
+        sum:          { type: number, example: 2.4 }
+        samples:      { type: integer, example: 60 }
+
+    MeasurementResponse:
+      type: object
+      properties:
+        station_id:  { type: integer, example: 1 }
+        sensor_type: { type: string,  example: temperature }
+        label:       { type: string,  example: Temperatur }
+        unit:        { type: string,  example: °C }
+        period:
+          type: string
+          enum: [raw, 15min, day, month]
+        count:       { type: integer, example: 96 }
+        data:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/MeasurementRaw'
+              - $ref: '#/components/schemas/MeasurementAbsolute'
+              - $ref: '#/components/schemas/MeasurementCumulative'
+
+    ApiKey:
+      type: object
+      properties:
+        id:         { type: integer, example: 1 }
+        role:
+          type: string
+          enum: [read, admin]
+        name:       { type: string, example: Frontend }
+        is_active:  { type: integer, enum: [0, 1], example: 1 }
+        created_at: { type: string, format: date-time }
+
+  # -------------------------------------------------------------------------
+  # Wiederverwendbare Responses
+  # -------------------------------------------------------------------------
+  responses:
+    Unauthorized:
+      description: Fehlender oder ungültiger API-Key
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { status: error, code: UNAUTHORIZED, message: Missing or invalid API key. }
+    Forbidden:
+      description: Unzureichende Berechtigungen
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { status: error, code: FORBIDDEN, message: Insufficient permissions for this action. }
+    NotFound:
+      description: Ressource nicht gefunden
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: Validierungsfehler
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+# ---------------------------------------------------------------------------
+# Pfade
+# ---------------------------------------------------------------------------
+paths:
+
+  # --------------------------------------------------------------------------
+  # POST /data  (Device)
+  # --------------------------------------------------------------------------
+  /data:
+    post:
+      summary: Messwerte senden
+      description: |
+        Empfängt Messwerte von einer Wetterstation.
+        Der Device-Key identifiziert die Station automatisch.
+        Unbekannte Sensor-Slugs führen zu einem 422-Fehler.
+      tags: [Device]
+      security:
+        - DeviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [readings]
+              properties:
+                recorded_at:
+                  type: string
+                  format: date-time
+                  description: Zeitstempel vom Gerät (ISO 8601). Fehlt er, wird die Server-Zeit verwendet.
+                  example: "2026-03-15T13:00:00"
+                readings:
+                  type: object
+                  description: Schlüssel = sensor_type slug, Wert = Messwert (numerisch)
+                  additionalProperties: { type: number }
+                  example:
+                    temperature: 21.5
+                    pressure: 1013.25
+                    rainfall: 0.3
+                    temperature_cpu: 38.2
+      responses:
+        "201":
+          description: Messwerte erfolgreich gespeichert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:   { type: string, example: ok }
+                  inserted: { type: integer, example: 4 }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+
+  # --------------------------------------------------------------------------
+  # Stationen
+  # --------------------------------------------------------------------------
+  /stations:
+    get:
+      summary: Alle aktiven Stationen auflisten
+      tags: [Stationen]
+      security:
+        - ReadKey: []
+        - AdminKey: []
+      responses:
+        "200":
+          description: Liste der Stationen
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Station' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+
+    post:
+      summary: Station anlegen
+      tags: [Stationen]
+      security:
+        - AdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:        { type: string, example: Garten }
+                description: { type: string }
+                location:    { type: string, example: Südseite Haus }
+                latitude:    { type: number, format: float }
+                longitude:   { type: number, format: float }
+                altitude_m:  { type: number, format: float }
+      responses:
+        "201":
+          description: Station angelegt. `api_key` einmalig anzeigen – danach nicht mehr abrufbar.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:      { type: integer, example: 1 }
+                  api_key: { type: string,  example: a3f9c2... }
+                  message: { type: string }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+
+  /stations/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+        example: 1
+
+    get:
+      summary: Stationsdetails inkl. Sensoren und Einstellungen
+      tags: [Stationen]
+      security:
+        - ReadKey: []
+        - AdminKey: []
+      responses:
+        "200":
+          description: Stationsdetails
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StationDetail' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+    put:
+      summary: Station aktualisieren
+      tags: [Stationen]
+      security:
+        - AdminKey: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:        { type: string }
+                description: { type: string }
+                location:    { type: string }
+                latitude:    { type: number, format: float }
+                longitude:   { type: number, format: float }
+                altitude_m:  { type: number, format: float }
+      responses:
+        "200":
+          description: Aktualisierung erfolgreich
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  id:     { type: integer, example: 1 }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+    delete:
+      summary: Station deaktivieren (Soft-Delete)
+      tags: [Stationen]
+      security:
+        - AdminKey: []
+      responses:
+        "200":
+          description: Station deaktiviert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  id:     { type: integer }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+  # --------------------------------------------------------------------------
+  # Einstellungen
+  # --------------------------------------------------------------------------
+  /stations/{id}/settings:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+        example: 1
+
+    get:
+      summary: Einstellungen einer Station abrufen
+      tags: [Einstellungen]
+      security:
+        - ReadKey: []
+        - AdminKey: []
+      responses:
+        "200":
+          description: Key-Value-Einstellungen
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  station_id: { type: integer }
+                  settings:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        value:      { type: string }
+                        updated_at: { type: string, format: date-time }
+                example:
+                  station_id: 1
+                  settings:
+                    timezone:
+                      value: Europe/Berlin
+                      updated_at: "2026-03-15T12:00:00"
+                    measurement_interval:
+                      value: "60"
+                      updated_at: "2026-03-15T12:00:00"
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+    put:
+      summary: Einstellungen setzen (Bulk-Update)
+      description: Alle gesendeten Keys werden gesetzt (Upsert). Nicht gesendete Keys bleiben unberührt.
+      tags: [Einstellungen]
+      security:
+        - AdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: { type: string }
+              example:
+                timezone: Europe/Berlin
+                measurement_interval: "60"
+                consolidation_enabled: "1"
+      responses:
+        "200":
+          description: Einstellungen gespeichert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:  { type: string, example: ok }
+                  updated: { type: integer, example: 3 }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+  # --------------------------------------------------------------------------
+  # Sensoren
+  # --------------------------------------------------------------------------
+  /sensors:
+    get:
+      summary: Sensoren einer Station auflisten
+      tags: [Sensoren]
+      security:
+        - ReadKey: []
+        - AdminKey: []
+      parameters:
+        - name: station_id
+          in: query
+          required: true
+          schema: { type: integer }
+          example: 1
+      responses:
+        "200":
+          description: Sensor-Liste
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Sensor' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+
+    post:
+      summary: Sensor anlegen
+      tags: [Sensoren]
+      security:
+        - AdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [station_id, sensor_type_id, name]
+              properties:
+                station_id:
+                  type: integer
+                  example: 1
+                sensor_type_id:
+                  type: integer
+                  description: ID aus der sensor_types-Tabelle
+                  example: 1
+                name:
+                  type: string
+                  example: BME280 Außen
+                model:
+                  type: string
+                  example: BME280
+                reporting_type:
+                  type: string
+                  enum: [delta, counter]
+                  default: delta
+                  description: Nur relevant für cumulative Sensortypen
+      responses:
+        "201":
+          description: Sensor angelegt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: integer, example: 3 }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "409":
+          description: Sensor dieses Typs existiert bereits für diese Station
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+
+  /sensors/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+        example: 1
+
+    put:
+      summary: Sensor aktualisieren
+      tags: [Sensoren]
+      security:
+        - AdminKey: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:           { type: string }
+                model:          { type: string }
+                reporting_type: { type: string, enum: [delta, counter] }
+      responses:
+        "200":
+          description: Aktualisierung erfolgreich
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  id:     { type: integer }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+    delete:
+      summary: Sensor deaktivieren (Soft-Delete)
+      tags: [Sensoren]
+      security:
+        - AdminKey: []
+      responses:
+        "200":
+          description: Sensor deaktiviert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  id:     { type: integer }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+  # --------------------------------------------------------------------------
+  # Messwerte
+  # --------------------------------------------------------------------------
+  /measurements:
+    get:
+      summary: Messwerte abrufen
+      tags: [Messwerte]
+      security:
+        - ReadKey: []
+        - AdminKey: []
+      parameters:
+        - name: station_id
+          in: query
+          required: true
+          schema: { type: integer }
+          example: 1
+        - name: type
+          in: query
+          required: true
+          description: Sensor-Slug (z. B. `temperature`, `rainfall`)
+          schema: { type: string }
+          example: temperature
+        - name: period
+          in: query
+          schema:
+            type: string
+            enum: [raw, 15min, day, month]
+            default: raw
+          description: |
+            Aggregationsstufe:
+            - `raw` – Rohdaten
+            - `15min` – 15-Minuten-Aggregate (aus measurements_consolidated)
+            - `day` – Tagesaggregate
+            - `month` – Monatsaggregate
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+          example: "2026-03-15T00:00:00"
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+          example: "2026-03-15T23:59:59"
+        - name: limit
+          in: query
+          schema: { type: integer, default: 500, maximum: 5000 }
+        - name: sort
+          in: query
+          description: Nur bei `period=raw` wirksam
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
+      responses:
+        "200":
+          description: Messwerte
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeasurementResponse' }
+              examples:
+                absolute_15min:
+                  summary: Temperatur – 15-Minuten-Aggregate
+                  value:
+                    station_id: 1
+                    sensor_type: temperature
+                    label: Temperatur
+                    unit: °C
+                    period: 15min
+                    count: 2
+                    data:
+                      - { period_start: "2026-03-15T10:00:00", avg: 18.5, min: 16.2, max: 20.1, samples: 15 }
+                      - { period_start: "2026-03-15T10:15:00", avg: 19.1, min: 18.0, max: 20.5, samples: 15 }
+                cumulative_day:
+                  summary: Niederschlag – Tagessummen
+                  value:
+                    station_id: 1
+                    sensor_type: rainfall
+                    label: Niederschlag
+                    unit: mm
+                    period: day
+                    count: 3
+                    data:
+                      - { period_start: "2026-03-13T00:00:00", sum: 5.1, samples: 96 }
+                      - { period_start: "2026-03-14T00:00:00", sum: 0.0, samples: 96 }
+                      - { period_start: "2026-03-15T00:00:00", sum: 2.4, samples: 60 }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+
+  # --------------------------------------------------------------------------
+  # API-Keys
+  # --------------------------------------------------------------------------
+  /api-keys:
+    get:
+      summary: Read- und Admin-Keys auflisten
+      description: Device-Keys (in `stations.api_key`) werden hier nicht aufgeführt.
+      tags: [API-Keys]
+      security:
+        - AdminKey: []
+      responses:
+        "200":
+          description: Key-Liste (ohne die eigentlichen Key-Werte)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ApiKey' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+
+    post:
+      summary: Neuen API-Key erstellen
+      tags: [API-Keys]
+      security:
+        - AdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, name]
+              properties:
+                role:
+                  type: string
+                  enum: [read, admin]
+                  example: read
+                name:
+                  type: string
+                  example: Frontend
+      responses:
+        "201":
+          description: Key erstellt. `api_key` einmalig anzeigen – danach nicht mehr abrufbar.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:      { type: integer, example: 2 }
+                  api_key: { type: string,  example: d9e1f3... }
+                  role:    { type: string,  example: read }
+                  message: { type: string }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "422": { $ref: '#/components/responses/ValidationError' }
+
+  /api-keys/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+        example: 2
+
+    delete:
+      summary: API-Key deaktivieren
+      tags: [API-Keys]
+      security:
+        - AdminKey: []
+      responses:
+        "200":
+          description: Key deaktiviert
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  id:     { type: integer }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Forbidden' }
+        "404": { $ref: '#/components/responses/NotFound' }
+
+# ---------------------------------------------------------------------------
+# Tags
+# ---------------------------------------------------------------------------
+tags:
+  - name: Device
+    description: Endpunkte für Sensor-Geräte (Pico, ESP …)
+  - name: Stationen
+    description: Stationen verwalten und abrufen
+  - name: Sensoren
+    description: Sensoren einer Station verwalten
+  - name: Einstellungen
+    description: Key-Value-Einstellungen pro Station
+  - name: Messwerte
+    description: Messwerte abrufen (roh und aggregiert)
+  - name: API-Keys
+    description: Read- und Admin-Keys verwalten
