@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WetterApp</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <script src="config.js"></script>
+    <style>
+        /* ----------------------------------------------------------------
+           Reset & Basis
+        ---------------------------------------------------------------- */
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        :root {
+            --bg:        #0f172a;
+            --surface:   #1e293b;
+            --surface2:  #334155;
+            --border:    #334155;
+            --text:      #e2e8f0;
+            --muted:     #94a3b8;
+            --accent:    #38bdf8;
+            --radius:    10px;
+            --gap:       1rem;
+        }
+
+        body {
+            background: var(--bg);
+            color:      var(--text);
+            font-family: system-ui, -apple-system, sans-serif;
+            font-size:  15px;
+            min-height: 100vh;
+        }
+
+        /* ----------------------------------------------------------------
+           Header
+        ---------------------------------------------------------------- */
+        header {
+            display:         flex;
+            align-items:     center;
+            gap:             0.75rem;
+            padding:         1rem 1.5rem;
+            background:      var(--surface);
+            border-bottom:   1px solid var(--border);
+        }
+
+        header h1 {
+            font-size:   1.15rem;
+            font-weight: 600;
+            color:       var(--accent);
+        }
+
+        #station-name {
+            font-size:  1.15rem;
+            font-weight: 400;
+            color:       var(--text);
+        }
+
+        /* ----------------------------------------------------------------
+           Navigationsleiste
+        ---------------------------------------------------------------- */
+        .nav-bar {
+            display:         flex;
+            align-items:     center;
+            gap:             0.5rem;
+            padding:         0.75rem 1.5rem;
+            background:      var(--surface);
+            border-bottom:   1px solid var(--border);
+            flex-wrap:       wrap;
+        }
+
+        .nav-view { display: flex; gap: 0.25rem; }
+
+        .nav-bar button {
+            background:    transparent;
+            border:        1px solid var(--border);
+            color:         var(--muted);
+            padding:       0.35rem 0.85rem;
+            border-radius: var(--radius);
+            cursor:        pointer;
+            font-size:     0.875rem;
+            transition:    background 0.15s, color 0.15s, border-color 0.15s;
+        }
+
+        .nav-bar button:hover { background: var(--surface2); color: var(--text); }
+        .nav-bar button.active {
+            background:   var(--accent);
+            border-color: var(--accent);
+            color:        #0f172a;
+            font-weight:  600;
+        }
+
+        .nav-date {
+            display:     flex;
+            align-items: center;
+            gap:         0.5rem;
+            margin-left: auto;
+        }
+
+        #date-label {
+            font-size:   0.925rem;
+            color:       var(--text);
+            min-width:   18ch;
+            text-align:  center;
+        }
+
+        #btn-today {
+            border-color: var(--surface2);
+            margin-left:  0.5rem;
+        }
+
+        /* ----------------------------------------------------------------
+           Fehlerbanner
+        ---------------------------------------------------------------- */
+        #error-banner {
+            background: #7f1d1d;
+            color:      #fca5a5;
+            padding:    0.75rem 1.5rem;
+            font-size:  0.875rem;
+        }
+
+        /* ----------------------------------------------------------------
+           Hauptinhalt
+        ---------------------------------------------------------------- */
+        main { padding: 1.5rem; display: flex; flex-direction: column; gap: 1.5rem; }
+
+        /* ----------------------------------------------------------------
+           Aktuelle Werte
+        ---------------------------------------------------------------- */
+        #current-values {
+            display:               grid;
+            grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+            gap:                   var(--gap);
+        }
+
+        .value-card {
+            background:    var(--surface);
+            border:        1px solid var(--border);
+            border-radius: var(--radius);
+            padding:       1rem;
+            display:       flex;
+            flex-direction: column;
+            align-items:   center;
+            gap:           0.25rem;
+            text-align:    center;
+        }
+
+        .val-icon  { font-size: 1.75rem; line-height: 1; }
+        .val-label { font-size: 0.75rem; color: var(--muted); }
+        .val-value { font-size: 1.5rem; font-weight: 600; color: var(--text); }
+        .val-unit  { font-size: 0.75rem; color: var(--muted); }
+
+        /* ----------------------------------------------------------------
+           Charts-Grid
+        ---------------------------------------------------------------- */
+        #charts-grid {
+            display:               grid;
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 480px), 1fr));
+            gap:                   var(--gap);
+        }
+
+        .chart-tile {
+            background:    var(--surface);
+            border:        1px solid var(--border);
+            border-radius: var(--radius);
+            padding:       1rem;
+            display:       flex;
+            flex-direction: column;
+            gap:           0.5rem;
+        }
+
+        .chart-header {
+            display:         flex;
+            justify-content: space-between;
+            align-items:     center;
+            font-size:       0.875rem;
+            font-weight:     600;
+            color:           var(--text);
+        }
+
+        .chart-unit {
+            font-size:  0.75rem;
+            color:      var(--muted);
+            font-weight: 400;
+        }
+
+        .chart-wrap { position: relative; height: 200px; }
+        .chart-wrap canvas { width: 100% !important; height: 100% !important; }
+
+        /* ----------------------------------------------------------------
+           Responsive
+        ---------------------------------------------------------------- */
+        @media (max-width: 600px) {
+            .nav-date { margin-left: 0; width: 100%; justify-content: center; }
+            main { padding: 1rem; }
+        }
+    </style>
+</head>
+<body>
+
+    <header>
+        <h1>🌤 WetterApp</h1>
+        <span style="color:var(--muted)">·</span>
+        <span id="station-name">Lädt …</span>
+    </header>
+
+    <nav class="nav-bar">
+        <div class="nav-view">
+            <button id="btn-day"   class="active">Tag</button>
+            <button id="btn-week">Woche</button>
+            <button id="btn-month">Monat</button>
+        </div>
+        <div class="nav-date">
+            <button id="btn-prev" title="Zurück">◀</button>
+            <span id="date-label"></span>
+            <button id="btn-next" title="Vor">▶</button>
+            <button id="btn-today">Heute</button>
+        </div>
+    </nav>
+
+    <div id="error-banner" hidden></div>
+
+    <main>
+        <div id="current-values"></div>
+        <div id="charts-grid"></div>
+    </main>
+
+    <script src="js/api.js"></script>
+    <script src="js/charts.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>

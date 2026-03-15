@@ -1,0 +1,9 @@
+# Secrets & local config
+api/config/config.php
+pico/secret.json
+pico/buffer.json
+frontend/config.js
+
+# Betriebssystem
+.DS_Store
+Thumbs.db
